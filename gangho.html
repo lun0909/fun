@@ -190,6 +190,55 @@
       animation: fadeSlideUp 0.38s cubic-bezier(0.22, 1, 0.36, 1) forwards;
     }
 
+    @keyframes stampPop {
+      0% {
+        opacity: 0;
+        transform: scale(1.65) rotate(-12deg);
+      }
+      70% {
+        opacity: 1;
+        transform: scale(0.94) rotate(-2deg);
+      }
+      100% {
+        opacity: 1;
+        transform: scale(1) rotate(-3deg);
+      }
+    }
+    .animate-stamp {
+      opacity: 0;
+      animation: stampPop 0.36s cubic-bezier(0.22, 1, 0.36, 1) 0.32s forwards;
+    }
+
+    /* Top-right compact Audio Toggle Button */
+    .audio-toggle-btn {
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      z-index: 1000;
+      width: 42px;
+      height: 42px;
+      border-radius: 9999px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(252, 249, 242, 0.92);
+      border: 1.5px solid rgba(181, 137, 56, 0.6);
+      color: var(--ink);
+      box-shadow: 0 4px 12px rgba(31, 29, 26, 0.14);
+      backdrop-filter: blur(4px);
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+    .audio-toggle-btn:hover {
+      border-color: var(--cinnabar);
+      background: #efe6d5;
+      transform: translateY(-1px);
+    }
+    .audio-toggle-btn.is-muted {
+      color: #8c8275;
+      border-color: rgba(140, 130, 117, 0.45);
+    }
+
     /* Toast */
     #toast {
       transition: opacity 0.25s ease, transform 0.25s ease;
@@ -220,6 +269,21 @@
   </style>
 </head>
 <body class="antialiased selection:bg-[#a82820] selection:text-[#f6f1e7]">
+
+  <!-- Compact Top-Right Audio Toggle (ON: ♪ / OFF: ♪ with /) -->
+  <button id="audio-toggle-btn" class="audio-toggle-btn" aria-label="소리 켜기 / 끄기" title="소리 켜기 / 끄기">
+    <svg id="audio-icon-on" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M9 18V5l12-2v13"></path>
+      <circle cx="6" cy="18" r="3"></circle>
+      <circle cx="18" cy="16" r="3"></circle>
+    </svg>
+    <svg id="audio-icon-off" class="hidden" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M9 18V5l12-2v13" opacity="0.45"></path>
+      <circle cx="6" cy="18" r="3" opacity="0.45"></circle>
+      <circle cx="18" cy="16" r="3" opacity="0.45"></circle>
+      <line x1="3" y1="3" x2="21" y2="21" stroke="#a82820" stroke-width="2.4"></line>
+    </svg>
+  </button>
 
   <!-- Main Container -->
   <div id="app" class="max-w-2xl mx-auto px-4 py-6 sm:py-10 min-h-screen flex flex-col justify-between">
@@ -264,6 +328,496 @@
   <canvas id="share-canvas" width="900" height="1200" class="hidden"></canvas>
 
   <script>
+    /**
+     * ============================================================================
+     * 0. WEB AUDIO API ENGINE
+     * BGM inspiration:
+     * 「子夜寄君書」 (《活俠傳》 Original Soundtrack)
+     * Composed by 楊尚峯 & 曾俊文
+     * © Obb Studio Inc.
+     *
+     * NOTE:
+     * This is a fan-made procedural recreation using Web Audio API.
+     * No original audio files are included.
+     *
+     * ============================================================================
+     */
+    class GanghoAudio {
+      constructor() {
+        this.bpm = 85;
+        this.enabled = true;
+        this.isPlaying = false;
+
+        this.ctx = null;
+        this.masterGain = null;
+        this.bgmGain = null;
+        this.dryGain = null;
+        this.wetGain = null;
+        this.reverbInput = null;
+        this.sfxGain = null;
+        this.noiseBuffer = null;
+
+        this.timerId = null;
+        this.loopStartTime = 0;
+        this.scheduledUpToBeat = -0.001;
+        this.score = this.#buildScore();
+      }
+
+      static noteToFreq(note) {
+        if (!note || note === "R") return 0;
+        const match = /^([A-G])(#|b)?(\d)$/.exec(note);
+        if (!match) return 0;
+        const semitones = { C: -9, D: -7, E: -5, F: -4, G: -2, A: 0, B: 2 };
+        let offset = semitones[match[1]];
+        if (match[2] === "#") offset += 1;
+        if (match[2] === "b") offset -= 1;
+        const octave = parseInt(match[3], 10);
+        return 440 * Math.pow(2, ((octave - 4) * 12 + offset) / 12);
+      }
+
+      #compileTrack(notes, trackType) {
+        let beat = 0;
+        return notes.map(([note, dur, vel = 0.8]) => {
+          const event = { note, dur, vel, startBeat: beat, trackType };
+          beat += dur;
+          return event;
+        });
+      }
+
+      #buildScore() {
+        const melodyRaw = [
+          ["E5", 0.5, 0.85], ["D5", 0.5, 0.8], ["C5", 1.0, 0.9],
+          ["A4", 0.5, 0.75], ["C5", 0.5, 0.8], ["D5", 1.0, 0.85],
+          ["C5", 0.5, 0.75], ["D5", 0.5, 0.8], ["E5", 0.5, 0.85],
+          ["D5", 0.5, 0.8], ["C5", 0.5, 0.75], ["D5", 0.5, 0.8], ["A4", 1.0, 0.85],
+
+          ["E5", 0.5, 0.85], ["D5", 0.5, 0.8], ["C5", 1.0, 0.9],
+          ["A4", 0.5, 0.75], ["C5", 0.5, 0.8], ["D5", 1.0, 0.85],
+          ["C5", 0.5, 0.8], ["G5", 0.5, 0.95], ["E5", 3.0, 0.9],
+
+          ["E5", 0.5, 0.85], ["D5", 0.5, 0.8], ["C5", 1.0, 0.9],
+          ["A4", 0.5, 0.75], ["C5", 0.5, 0.8], ["D5", 1.0, 0.85],
+          ["C5", 0.5, 0.8], ["D5", 0.5, 0.85], ["E5", 1.0, 0.9],
+          ["G5", 1.0, 0.92], ["A5", 1.0, 0.95],
+
+          ["E5", 0.5, 0.85], ["D5", 0.5, 0.8], ["A4", 1.0, 0.85],
+          ["E5", 0.5, 0.8], ["D5", 0.5, 0.75], ["A4", 1.0, 0.82],
+          ["G4", 1.0, 0.75], ["A4", 3.0, 0.85],
+
+          ["G4", 0.5, 0.75], ["E5", 0.5, 0.85], ["B4", 0.5, 0.8], ["D5", 0.5, 0.82],
+          ["C5", 1.0, 0.88], ["C5", 0.25, 0.7], ["D5", 0.25, 0.75], ["C5", 0.5, 0.78],
+          ["A4", 1.0, 0.8], ["C5", 0.5, 0.8], ["D5", 0.5, 0.82],
+          ["C5", 0.5, 0.8], ["D5", 0.5, 0.82], ["C5", 0.5, 0.78], ["D5", 0.5, 0.82],
+          ["A5", 1.0, 0.92], ["E5", 0.5, 0.85], ["D5", 0.5, 0.8],
+          ["A4", 1.0, 0.82], ["E5", 0.5, 0.8], ["D5", 0.5, 0.78],
+          ["A4", 0.5, 0.75], ["D5", 0.5, 0.78], ["G4", 1.0, 0.75], ["A4", 2.0, 0.85]
+        ];
+
+        const arpeggioBar = (notes) => notes.map((n) => [n, 0.5, 0.36]);
+        const bassRaw = [
+          ...arpeggioBar(["A2", "E3", "A3", "C4", "E4", "C4", "A3", "E3"]),
+          ...arpeggioBar(["F2", "C3", "F3", "A3", "C4", "A3", "F3", "C3"]),
+          ...arpeggioBar(["D2", "A2", "D3", "F3", "A3", "F3", "D3", "A2"]),
+          ...arpeggioBar(["E2", "B2", "E3", "G3", "B3", "G3", "E3", "B2"]),
+          ...arpeggioBar(["F2", "C3", "F3", "A3", "C4", "A3", "F3", "C3"]),
+          ...arpeggioBar(["G2", "D3", "G3", "B3", "D4", "B3", "G3", "D3"]),
+          ...arpeggioBar(["D2", "A2", "D3", "F3", "E2", "B2", "E3", "G3"]),
+          ["A2", 0.5, 0.4], ["E3", 0.5, 0.36], ["A3", 0.5, 0.36], ["B3", 0.5, 0.36],
+          ["C4", 2.0, 0.35],
+          ...arpeggioBar(["F2", "C3", "F3", "A3", "G2", "D3", "G3", "B3"]),
+          ...arpeggioBar(["A2", "E3", "A3", "C4", "E4", "C4", "A3", "E3"]),
+          ...arpeggioBar(["D2", "A2", "D3", "F3", "G2", "D3", "G3", "B3"]),
+          ["E2", 0.5, 0.38], ["B2", 0.5, 0.35], ["E3", 1.0, 0.34],
+          ["A2", 2.0, 0.42]
+        ];
+
+        const melody = this.#compileTrack(melodyRaw, "melody");
+        const bass = this.#compileTrack(bassRaw, "bass");
+        return {
+          totalBeats: 48,
+          events: [...melody, ...bass].sort((a, b) => a.startBeat - b.startBeat)
+        };
+      }
+
+      #initAudio() {
+        if (this.ctx) return;
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        this.ctx = new AudioCtx();
+
+        this.masterGain = this.ctx.createGain();
+        this.masterGain.gain.value = this.enabled ? 1.0 : 0.0001;
+        this.masterGain.connect(this.ctx.destination);
+
+        this.bgmGain = this.ctx.createGain();
+        this.bgmGain.gain.value = 0.55;
+        this.bgmGain.connect(this.masterGain);
+
+        this.dryGain = this.ctx.createGain();
+        this.dryGain.gain.value = 0.78;
+        this.dryGain.connect(this.bgmGain);
+
+        this.wetGain = this.ctx.createGain();
+        this.wetGain.gain.value = 0.38;
+        this.wetGain.connect(this.bgmGain);
+
+        const convolver = this.ctx.createConvolver();
+        convolver.buffer = this.#createImpulseResponse(2.3, 2.8);
+        convolver.connect(this.wetGain);
+        this.reverbInput = convolver;
+
+        this.sfxGain = this.ctx.createGain();
+        this.sfxGain.gain.value = 0.85;
+        this.sfxGain.connect(this.masterGain);
+
+        // Shared 1s white noise buffer for paper / drum / stamp SFX
+        const sr = this.ctx.sampleRate;
+        this.noiseBuffer = this.ctx.createBuffer(1, sr, sr);
+        const out = this.noiseBuffer.getChannelData(0);
+        for (let i = 0; i < sr; i++) out[i] = Math.random() * 2 - 1;
+      }
+
+      #createImpulseResponse(duration, decay) {
+        const rate = this.ctx.sampleRate;
+        const length = Math.floor(rate * duration);
+        const buffer = this.ctx.createBuffer(2, length, rate);
+        for (let ch = 0; ch < 2; ch++) {
+          const data = buffer.getChannelData(ch);
+          for (let i = 0; i < length; i++) {
+            data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / length, decay);
+          }
+        }
+        return buffer;
+      }
+
+      #triggerNote(freq, startTime, duration, velocity, trackType) {
+        if (!freq || !this.ctx) return;
+        const ctx = this.ctx;
+        const env = ctx.createGain();
+        const filter = ctx.createBiquadFilter();
+
+        if (trackType === "melody") {
+          // Strictly Flute (대금·소금)
+          const osc = ctx.createOscillator();
+          const lfo = ctx.createOscillator();
+          const lfoGain = ctx.createGain();
+
+          osc.type = "sine";
+          osc.frequency.setValueAtTime(freq, startTime);
+
+          lfo.frequency.setValueAtTime(5.2, startTime);
+          lfoGain.gain.setValueAtTime(freq * 0.006, startTime);
+          lfo.connect(lfoGain);
+          lfoGain.connect(osc.frequency);
+
+          filter.type = "lowpass";
+          filter.frequency.setValueAtTime(2400, startTime);
+
+          const atk = Math.min(0.11, duration * 0.3);
+          env.gain.setValueAtTime(0.0001, startTime);
+          env.gain.linearRampToValueAtTime(velocity * 0.32, startTime + atk);
+          env.gain.setValueAtTime(velocity * 0.28, startTime + Math.max(atk, duration - 0.08));
+          env.gain.exponentialRampToValueAtTime(0.0008, startTime + duration + 0.25);
+
+          osc.connect(filter);
+          osc.start(startTime);
+          lfo.start(startTime);
+          osc.stop(startTime + duration + 0.3);
+          lfo.stop(startTime + duration + 0.3);
+        } else {
+          // Soft warm bass arpeggio
+          const osc1 = ctx.createOscillator();
+          const osc2 = ctx.createOscillator();
+          osc1.type = "triangle";
+          osc2.type = "sine";
+          osc1.frequency.setValueAtTime(freq, startTime);
+          osc2.frequency.setValueAtTime(freq * 2, startTime);
+
+          const g2 = ctx.createGain();
+          g2.gain.value = 0.12;
+
+          filter.type = "lowpass";
+          filter.frequency.setValueAtTime(1100, startTime);
+
+          env.gain.setValueAtTime(0.0001, startTime);
+          env.gain.linearRampToValueAtTime(velocity * 0.36, startTime + 0.015);
+          env.gain.exponentialRampToValueAtTime(0.0008, startTime + duration + 0.65);
+
+          osc1.connect(filter);
+          osc2.connect(g2);
+          g2.connect(filter);
+          osc1.start(startTime);
+          osc2.start(startTime);
+          osc1.stop(startTime + duration + 0.7);
+          osc2.stop(startTime + duration + 0.7);
+        }
+
+        filter.connect(env);
+        env.connect(this.dryGain);
+        env.connect(this.reverbInput);
+      }
+
+      #schedule() {
+        if (!this.isPlaying || !this.ctx) return;
+        const lookaheadSec = 0.22;
+        const secPerBeat = 60 / this.bpm;
+        const now = this.ctx.currentTime;
+        const windowEndBeat = (now + lookaheadSec - this.loopStartTime) / secPerBeat;
+
+        for (const ev of this.score.events) {
+          if (ev.startBeat > this.scheduledUpToBeat && ev.startBeat <= windowEndBeat) {
+            const playTime = this.loopStartTime + ev.startBeat * secPerBeat;
+            const durSec = ev.dur * secPerBeat;
+            this.#triggerNote(
+              GanghoAudio.noteToFreq(ev.note),
+              playTime,
+              durSec,
+              ev.vel,
+              ev.trackType
+            );
+          }
+        }
+        this.scheduledUpToBeat = windowEndBeat;
+
+        if (windowEndBeat >= this.score.totalBeats) {
+          this.loopStartTime += this.score.totalBeats * secPerBeat;
+          this.scheduledUpToBeat = -0.001;
+        }
+      }
+
+      async ensureStarted() {
+        try {
+          this.#initAudio();
+          if (!this.ctx) return;
+          if (this.ctx.state === "suspended") await this.ctx.resume();
+          if (this.enabled && !this.isPlaying) {
+            this.isPlaying = true;
+            this.loopStartTime = this.ctx.currentTime + 0.08;
+            this.scheduledUpToBeat = -0.001;
+            this.#schedule();
+            this.timerId = setInterval(() => this.#schedule(), 50);
+          }
+        } catch (e) {}
+      }
+
+      async toggle() {
+        this.enabled = !this.enabled;
+        this.#initAudio();
+        if (!this.ctx) return this.enabled;
+
+        if (this.enabled) {
+          if (this.ctx.state === "suspended") await this.ctx.resume();
+          this.masterGain.gain.cancelScheduledValues(this.ctx.currentTime);
+          this.masterGain.gain.setTargetAtTime(1.0, this.ctx.currentTime, 0.04);
+          if (!this.isPlaying) {
+            await this.ensureStarted();
+          }
+          this.playUiTap();
+        } else {
+          this.masterGain.gain.cancelScheduledValues(this.ctx.currentTime);
+          this.masterGain.gain.setTargetAtTime(0.0001, this.ctx.currentTime, 0.05);
+        }
+        return this.enabled;
+      }
+
+      // 1. Choice Click: Hanji paper rustle + bamboo slip tap
+      playChoice() {
+        if (!this.enabled) return;
+        this.#initAudio();
+        if (!this.ctx) return;
+        const now = this.ctx.currentTime;
+
+        // Hanji paper rustle (0.08s white noise through bandpass ~1800Hz)
+        const noise = this.ctx.createBufferSource();
+        noise.buffer = this.noiseBuffer;
+        const bp = this.ctx.createBiquadFilter();
+        bp.type = "bandpass";
+        bp.frequency.setValueAtTime(1800, now);
+        bp.Q.value = 1.4;
+        const nEnv = this.ctx.createGain();
+        nEnv.gain.setValueAtTime(0.0001, now);
+        nEnv.gain.linearRampToValueAtTime(0.22, now + 0.012);
+        nEnv.gain.exponentialRampToValueAtTime(0.0008, now + 0.08);
+        noise.connect(bp);
+        bp.connect(nEnv);
+        nEnv.connect(this.sfxGain);
+        noise.start(now);
+        noise.stop(now + 0.09);
+
+        // Bamboo slip tap (triangle 480Hz -> 190Hz in 0.06s)
+        const osc = this.ctx.createOscillator();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(480, now);
+        osc.frequency.exponentialRampToValueAtTime(190, now + 0.06);
+        const oEnv = this.ctx.createGain();
+        oEnv.gain.setValueAtTime(0.0001, now);
+        oEnv.gain.linearRampToValueAtTime(0.18, now + 0.006);
+        oEnv.gain.exponentialRampToValueAtTime(0.0008, now + 0.065);
+        osc.connect(oEnv);
+        oEnv.connect(this.sfxGain);
+        osc.start(now);
+        osc.stop(now + 0.07);
+      }
+
+      // 2. Adaptive Branch Trigger: Martial-arts war drum (대고)
+      playAdaptiveDrum() {
+        if (!this.enabled) return;
+        this.#initAudio();
+        if (!this.ctx) return;
+        const now = this.ctx.currentTime;
+
+        const osc = this.ctx.createOscillator();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(140, now);
+        osc.frequency.exponentialRampToValueAtTime(44, now + 0.45);
+
+        const env = this.ctx.createGain();
+        env.gain.setValueAtTime(0.0001, now);
+        env.gain.linearRampToValueAtTime(0.65, now + 0.01);
+        env.gain.exponentialRampToValueAtTime(0.001, now + 0.55);
+
+        osc.connect(env);
+        env.connect(this.sfxGain);
+        env.connect(this.reverbInput);
+        osc.start(now);
+        osc.stop(now + 0.58);
+
+        // Impact transient
+        const noise = this.ctx.createBufferSource();
+        noise.buffer = this.noiseBuffer;
+        const lp = this.ctx.createBiquadFilter();
+        lp.type = "lowpass";
+        lp.frequency.setValueAtTime(420, now);
+        const nEnv = this.ctx.createGain();
+        nEnv.gain.setValueAtTime(0.32, now);
+        nEnv.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+        noise.connect(lp);
+        lp.connect(nEnv);
+        nEnv.connect(this.sfxGain);
+        noise.start(now);
+        noise.stop(now + 0.1);
+      }
+
+      // 3. Result Reveal: Bronze Gong (징) + Crimson Seal Stamp (낙관)
+      playResultGong() {
+        if (!this.enabled) return;
+        this.#initAudio();
+        if (!this.ctx) return;
+        const now = this.ctx.currentTime;
+
+        const partials = [
+          { freq: 165, amp: 0.28, dec: 2.6 },
+          { freq: 251, amp: 0.18, dec: 2.2 },
+          { freq: 358, amp: 0.12, dec: 1.8 },
+          { freq: 497, amp: 0.08, dec: 1.4 }
+        ];
+
+        const mod = this.ctx.createOscillator();
+        const modGain = this.ctx.createGain();
+        mod.frequency.setValueAtTime(4.2, now);
+        modGain.gain.setValueAtTime(6.5, now);
+        mod.connect(modGain);
+        mod.start(now);
+        mod.stop(now + 2.7);
+
+        for (const p of partials) {
+          const osc = this.ctx.createOscillator();
+          osc.type = "sine";
+          osc.frequency.setValueAtTime(p.freq, now);
+          modGain.connect(osc.frequency);
+
+          const env = this.ctx.createGain();
+          env.gain.setValueAtTime(0.0001, now);
+          env.gain.linearRampToValueAtTime(p.amp, now + 0.03);
+          env.gain.exponentialRampToValueAtTime(0.0008, now + p.dec);
+
+          osc.connect(env);
+          env.connect(this.sfxGain);
+          env.connect(this.reverbInput);
+          osc.start(now);
+          osc.stop(now + p.dec + 0.05);
+        }
+
+        // Synced crimson seal stamp ~350ms later
+        setTimeout(() => this.playStamp(), 350);
+      }
+
+      playStamp() {
+        if (!this.enabled || !this.ctx) return;
+        const now = this.ctx.currentTime;
+
+        const osc = this.ctx.createOscillator();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(110, now);
+        osc.frequency.exponentialRampToValueAtTime(45, now + 0.09);
+        const env = this.ctx.createGain();
+        env.gain.setValueAtTime(0.0001, now);
+        env.gain.linearRampToValueAtTime(0.38, now + 0.008);
+        env.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+        osc.connect(env);
+        env.connect(this.sfxGain);
+        osc.start(now);
+        osc.stop(now + 0.12);
+
+        const noise = this.ctx.createBufferSource();
+        noise.buffer = this.noiseBuffer;
+        const bp = this.ctx.createBiquadFilter();
+        bp.type = "bandpass";
+        bp.frequency.setValueAtTime(950, now);
+        const nEnv = this.ctx.createGain();
+        nEnv.gain.setValueAtTime(0.18, now);
+        nEnv.gain.exponentialRampToValueAtTime(0.001, now + 0.04);
+        noise.connect(bp);
+        bp.connect(nEnv);
+        nEnv.connect(this.sfxGain);
+        noise.start(now);
+        noise.stop(now + 0.05);
+      }
+
+      // 4. Light UI Tap
+      playUiTap() {
+        if (!this.enabled) return;
+        this.#initAudio();
+        if (!this.ctx) return;
+        const now = this.ctx.currentTime;
+        const osc = this.ctx.createOscillator();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(560, now);
+        osc.frequency.exponentialRampToValueAtTime(280, now + 0.04);
+        const env = this.ctx.createGain();
+        env.gain.setValueAtTime(0.0001, now);
+        env.gain.linearRampToValueAtTime(0.14, now + 0.005);
+        env.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+        osc.connect(env);
+        env.connect(this.sfxGain);
+        osc.start(now);
+        osc.stop(now + 0.05);
+      }
+    }
+
+    const audio = new GanghoAudio();
+
+    const $audioToggleBtn = document.getElementById("audio-toggle-btn");
+    const $audioIconOn = document.getElementById("audio-icon-on");
+    const $audioIconOff = document.getElementById("audio-icon-off");
+
+    function updateAudioToggleUI() {
+      if (audio.enabled) {
+        $audioToggleBtn.classList.remove("is-muted");
+        $audioIconOn.classList.remove("hidden");
+        $audioIconOff.classList.add("hidden");
+      } else {
+        $audioToggleBtn.classList.add("is-muted");
+        $audioIconOn.classList.add("hidden");
+        $audioIconOff.classList.remove("hidden");
+      }
+    }
+
+    $audioToggleBtn.addEventListener("click", async () => {
+      await audio.toggle();
+      updateAudioToggleUI();
+    });
+
     /**
      * ============================================================================
      * 1. DATA: 50 QUESTIONS ACROSS 5 STAGES (VERBATIM)
@@ -907,6 +1461,9 @@
     }
 
     function startNewQuiz() {
+      audio.ensureStarted();
+      audio.playUiTap();
+
       const s1 = pickRandom(QUESTIONS.filter(q => q.stage === 1), 2);
       const s2 = pickRandom(QUESTIONS.filter(q => q.stage === 2), 2);
       const s3 = pickRandom(QUESTIONS.filter(q => q.stage === 3), 2);
@@ -940,6 +1497,9 @@
           ...s4Adaptive,
           ...state.stage5Pool
         ];
+        audio.playAdaptiveDrum();
+      } else if (state.currentIndex < 9) {
+        audio.playChoice();
       }
 
       if (state.currentIndex < 9) {
@@ -947,6 +1507,7 @@
         render();
         window.scrollTo({ top: 0, behavior: "smooth" });
       } else {
+        audio.playResultGong();
         state.screen = "result";
         render();
         window.scrollTo({ top: 0, behavior: "smooth" });
@@ -955,6 +1516,7 @@
 
     function handleBack() {
       if (state.currentIndex > 0) {
+        audio.playUiTap();
         state.currentIndex -= 1;
         state.answers = state.answers.slice(0, state.currentIndex);
         render();
@@ -1139,6 +1701,7 @@
      * ============================================================================
      */
     function openCharModal(char) {
+      audio.playUiTap();
       const sealChars = char.code.split("·");
       document.getElementById("modal-seal").innerHTML = sealChars.map(ch => `<span>${ch}</span>`).join("");
       document.getElementById("modal-work-badge").textContent = `${char.category} · ${char.work}`;
@@ -1505,6 +2068,8 @@
       const sharedBtn = document.getElementById("btn-start-from-shared");
       if (sharedBtn) sharedBtn.addEventListener("click", startNewQuiz);
       document.getElementById("btn-codex").addEventListener("click", () => {
+        audio.ensureStarted();
+        audio.playUiTap();
         state.screen = "codex";
         render();
         window.scrollTo({ top: 0, behavior: "smooth" });
@@ -1609,7 +2174,7 @@
             </div>
 
             <div class="flex items-center gap-4 sm:gap-5 mb-5">
-              <div class="seal-square shrink-0">
+              <div class="seal-square animate-stamp shrink-0">
                 ${sealChars.map(ch => `<span>${ch}</span>`).join("")}
               </div>
               <div>
@@ -1727,8 +2292,12 @@
       });
 
       // Bind Share & Replay buttons
-      document.getElementById("btn-save-png").addEventListener("click", () => downloadResultPng(res));
+      document.getElementById("btn-save-png").addEventListener("click", () => {
+        audio.playUiTap();
+        downloadResultPng(res);
+      });
       document.getElementById("btn-copy-text").addEventListener("click", () => {
+        audio.playUiTap();
         const txt = [
           `[강호인격록 (江湖人格錄)]`,
           `나와 닮은 무협 인물: ${char.name} (${char.work})`,
@@ -1741,9 +2310,13 @@
         ].join("\n");
         copyTextToClipboard(txt, "결과 텍스트가 클립보드에 복사되었습니다!");
       });
-      document.getElementById("btn-share-link").addEventListener("click", () => shareResultLink(res));
+      document.getElementById("btn-share-link").addEventListener("click", () => {
+        audio.playUiTap();
+        shareResultLink(res);
+      });
       document.getElementById("btn-retry").addEventListener("click", startNewQuiz);
       document.getElementById("btn-result-codex").addEventListener("click", () => {
+        audio.playUiTap();
         state.screen = "codex";
         render();
         window.scrollTo({ top: 0, behavior: "smooth" });
@@ -1804,6 +2377,7 @@
       `;
 
       document.getElementById("btn-codex-back").addEventListener("click", () => {
+        audio.playUiTap();
         state.screen = state.answers.length === 10 ? "result" : "intro";
         render();
         window.scrollTo({ top: 0, behavior: "smooth" });
